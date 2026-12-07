@@ -44,7 +44,12 @@
   @media (min-width: 700px) { .stage { grid-template-columns: 1fr 1fr; } }
   figure { margin: 0; }
   figcaption { color: var(--muted); font-size: .9rem; }
-  video, canvas { width: 100%; background: #000; border-radius: 4px; display: block; aspect-ratio: 16 / 9; }
+  video { width: 100%; background: #000; border-radius: 4px; display: block; aspect-ratio: 16 / 9; }
+  canvas { display: block; max-width: 100%; max-height: 70vh; width: auto; height: auto; background: #000; border-radius: 4px; }
+  .live { position: relative; }
+  .overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, .72); color: #fff; font-size: 1.25rem; font-weight: 600; border-radius: 4px; text-align: center; padding: 1rem; }
+  .overlay[hidden] { display: none; }
+  #timerRow { font-variant-numeric: tabular-nums; }
   #status { font-weight: 600; min-height: 1.5em; }
   #status.bad { color: var(--bad); }
   table { border-collapse: collapse; width: 100%; font-size: .95rem; }
@@ -66,6 +71,8 @@
       <label><input type="radio" name="mode" value="canvas" checked> A. Canvas (one recorder)</label>
       <label><input type="radio" name="mode" value="parts"> B. Parts (a new recorder per camera, joined at the end)</label>
     </div>
+    <label><input type="checkbox" id="newFirst" aria-describedby="newFirstHint"> B only: open the new camera before closing the old one</label>
+    <p id="newFirstHint" class="hint">If the device can't open two cameras at once (NotReadableError and the like), the page falls back to closing the old one first, and says so.</p>
   </fieldset>
 
   <fieldset>
@@ -85,15 +92,17 @@
     <button id="btnStop" type="button" disabled>Stop</button>
   </div>
   <p id="status" role="status"></p>
+  <p id="timerRow">Recording time: <span id="timer">0:00</span></p>
 
   <div class="stage">
-    <figure>
+    <figure class="live">
       <video id="live" playsinline muted autoplay aria-label="Live camera"></video>
+      <div id="overlay" class="overlay" hidden aria-hidden="true">Switching camera…<br>(the timer is paused)</div>
       <figcaption>Live camera (not recorded directly in approach A)</figcaption>
     </figure>
     <figure>
       <canvas id="canvas" width="1280" height="720" aria-label="What approach A records"></canvas>
-      <figcaption>What approach A records: 1280 × 720, letterboxed</figcaption>
+      <figcaption id="canvasCaption">What approach A records: sized to the first camera at Start, the other camera letterboxed</figcaption>
     </figure>
   </div>
 
@@ -122,13 +131,27 @@ import { pickMimeType } from "/libRio/source/m_mediax/capture/mimeType.js";
 import { inspectBuiltin, builtinMatch, joinBuiltin } from "/libRio/source/m_mediax/convert/builtinJoin.js";
 
 const $ = (id) => document.getElementById(id);
-const W = 1280, H = 720, FPS = 30;
+const FPS = 30;
+let W = 1280, H = 720; // approach A: set from the first camera's orientation at Start
 const live = $("live"), canvas = $("canvas"), ctx = canvas.getContext("2d"), result = $("result");
 const now = () => performance.now();
 
 let mic = null, cam = null, facing = "user", recorder = null, mime = null;
 let run = null, parts = [], chunks = [], resultBlob = null, resultUrl = null;
 let drawing = false, held = null, awaitingFrame = null, autoTimer = null, stopTimer = null, switching = false;
+let timerAcc = 0, timerSince = null, timerTick = null;
+const ms = (t) => Math.round(now() - t);
+
+// ── The recording timer: B pauses it for a switch's gap, as the planned UX does ──
+function paintTimer() {
+  const sec = Math.floor((timerAcc + (timerSince !== null ? now() - timerSince : 0)) / 1000);
+  $("timer").textContent = Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0");
+}
+function timerStart() { timerAcc = 0; timerSince = now(); clearInterval(timerTick); timerTick = setInterval(paintTimer, 250); paintTimer(); }
+function timerPause() { if (timerSince !== null) { timerAcc += now() - timerSince; timerSince = null; } paintTimer(); }
+function timerResume() { if (timerSince === null) timerSince = now(); }
+function timerStop() { timerPause(); clearInterval(timerTick); return +(timerAcc / 1000).toFixed(1); }
+function overlay(on) { $("overlay").hidden = !on; }
 
 function mode() { return document.querySelector('input[name="mode"]:checked').value; }
 function say(text, bad) { const s = $("status"); s.textContent = text; s.className = bad ? "bad" : ""; }
@@ -149,12 +172,25 @@ function setButtons(state) {
 function micState() { const t = mic && mic.getAudioTracks()[0]; return t ? (t.readyState === "live" && !t.muted ? "live" : t.readyState + (t.muted ? ", muted" : "")) : "none"; }
 function settingsOf(track, which) { const s = track && track.getSettings ? track.getSettings() : {}; return { width: s.width || null, height: s.height || null, facing: s.facingMode || which }; }
 
-/** Open a camera by facingMode. `exact` on a switch, so the browser can't quietly hand back the same one. */
-async function openCamera(which, exact) {
+/** getUserMedia for a camera by facingMode. `exact` on a switch, so the browser can't quietly hand back the same one. */
+function getCamera(which, exact) {
   const video = { facingMode: exact ? { exact: which } : which, width: { ideal: 1280 }, height: { ideal: 720 } };
-  const stream = await navigator.mediaDevices.getUserMedia({ video, audio: false });
+  return navigator.mediaDevices.getUserMedia({ video, audio: false });
+}
+/** Show a camera in the live player; resolves at its first presented frame (requestVideoFrameCallback, else loadeddata). */
+function showCamera(stream) {
   live.srcObject = stream;
-  await live.play().catch(() => {});
+  const frame = new Promise((resolve) => {
+    if (live.requestVideoFrameCallback) live.requestVideoFrameCallback(() => resolve());
+    else live.addEventListener("loadeddata", () => resolve(), { once: true });
+    setTimeout(resolve, 5000);
+  });
+  live.play().catch(() => {});
+  return frame;
+}
+async function openCamera(which, exact) {
+  const stream = await getCamera(which, exact);
+  await showCamera(stream);
   return stream;
 }
 
@@ -195,7 +231,7 @@ function newRecorder(stream) {
   const mine = [];
   rec.ondataavailable = (e) => { if (e.data && e.data.size) mine.push(e.data); };
   rec.onerror = (e) => { const name = (e.error && e.error.name) || "error"; run.errors.push(name); log("Recorder error: " + name); };
-  rec.onstart = () => { if (run.pendingStart) { const gap = now() - run.pendingStart; run.switches[run.switches.length - 1].gapMs = Math.round(gap); log("New part started " + Math.round(gap) + " ms after the switch (cut)."); run.pendingStart = null; switching = false; } };
+  rec.started = new Promise((resolve) => { rec.onstart = () => resolve(now()); });
   rec.done = new Promise((resolve) => { rec.onstop = () => resolve(new Blob(mine, { type: (mine[0] && mine[0].type) || mime || "" })); });
   rec.start(1000);
   return rec;
@@ -221,11 +257,17 @@ async function turnOn() {
 function startRec() {
   const m = mode();
   run = { mode: m, ua: navigator.userAgent, mime, t0: now(), switches: [], errors: [], paints: 0, cameraFrames: 0,
-          micAtStart: micState(), parts: [], pendingStart: null };
+          micAtStart: micState(), parts: [], newFirst: m === "parts" && $("newFirst").checked };
   parts = []; resultBlob = null; $("result").removeAttribute("src");
   $("log").textContent = "";
   try {
     if (m === "canvas") {
+      // The first camera's native orientation: portrait stays portrait, so the comparison with B is fair.
+      const portrait = live.videoHeight > live.videoWidth;
+      W = portrait ? 720 : 1280; H = portrait ? 1280 : 720;
+      canvas.width = W; canvas.height = H;
+      run.canvas = W + "x" + H;
+      $("canvasCaption").textContent = "What approach A records: " + W + " × " + H + " (" + (portrait ? "portrait" : "landscape") + "), the other camera letterboxed";
       const stream = new MediaStream([canvas.captureStream(FPS).getVideoTracks()[0], mic.getAudioTracks()[0]]);
       recorder = newRecorder(stream);
     } else {
@@ -235,7 +277,8 @@ function startRec() {
   } catch (err) {
     say("The recorder wouldn't start: " + err.name, true); log("MediaRecorder failed: " + err.name); return;
   }
-  log("Recording (" + (m === "canvas" ? "A, canvas" : "B, parts") + ").");
+  timerStart();
+  log("Recording (" + (m === "canvas" ? "A, canvas " + run.canvas : "B, parts" + (run.newFirst ? ", new camera first" : "")) + ").");
   setButtons("recording");
   say("Recording. Switch camera when ready.");
   const every = Number($("autoEvery").value), times = Number($("autoTimes").value), stopMin = Number($("autoStop").value);
@@ -251,6 +294,7 @@ async function switchCamera() {
   switching = true;
   const next = facing === "user" ? "environment" : "user";
   const micBefore = mic.getAudioTracks()[0].id;
+  const pressed = now();
   const entry = { at: ((now() - run.t0) / 1000).toFixed(1), to: next, gapMs: null, micLive: null, sameMicTrack: null, error: null };
   run.switches.push(entry);
   say("Switching to the " + (next === "user" ? "front" : "back") + " camera…");
@@ -263,14 +307,50 @@ async function switchCamera() {
       cam = await openCamera(next, true);
       // The mic track is never touched.
     } else {
-      run.pendingStart = now();
+      // Phases, in ms: recorderStop (stop → last data), trackStop, getUserMedia, firstFrame (srcObject → first
+      // presented frame), recorderStart (new recorder → its start event). gapMs is the cut in the recording:
+      // pause → new start. totalMs is Switch pressed → new start.
+      entry.phases = {};
+      entry.order = "old-first";
+      let fresh = null;
+      if (run.newFirst) {
+        const t = now();
+        try {
+          fresh = await getCamera(next, true);
+          entry.phases.getUserMedia = ms(t);
+          entry.order = "new-first";
+          const old = cam.getVideoTracks()[0];
+          entry.oldCameraAfterOpen = old.readyState + (old.muted ? ", muted" : "");
+          log("New camera opened first in " + entry.phases.getUserMedia + " ms; the old one is " + entry.oldCameraAfterOpen + ".");
+        } catch (err) {
+          if (!/^(NotReadableError|AbortError|TrackStartError|SourceUnavailableError)$/.test(err.name)) throw err;
+          entry.order = "old-first (new-first failed: " + err.name + ")";
+          log("Opening the new camera first failed (" + err.name + "); closing the old one first.");
+        }
+      }
+      const cut = now();
+      overlay(true); timerPause();
       recorder.pause();
       const old = recorder;
+      let t = now();
       old.stop();
       parts.push(await old.done);
-      for (const t of cam.getVideoTracks()) t.stop();
-      cam = await openCamera(next, true);
+      entry.phases.recorderStop = ms(t);
+      t = now();
+      for (const track of cam.getVideoTracks()) track.stop();
+      entry.phases.trackStop = ms(t);
+      if (!fresh) { t = now(); fresh = await getCamera(next, true); entry.phases.getUserMedia = ms(t); }
+      cam = fresh;
+      t = now();
+      await showCamera(cam);
+      entry.phases.firstFrame = ms(t);
+      t = now();
       recorder = newRecorder(new MediaStream([cam.getVideoTracks()[0], mic.getAudioTracks()[0]]));
+      await recorder.started;
+      entry.phases.recorderStart = ms(t);
+      entry.gapMs = ms(cut); entry.totalMs = ms(pressed);
+      overlay(false); timerResume(); switching = false;
+      log("New part started: a " + entry.gapMs + " ms cut, " + entry.totalMs + " ms from Switch (" + entry.order + ").");
       run.parts.push(settingsOf(cam.getVideoTracks()[0], next));
     }
     facing = next;
@@ -282,6 +362,7 @@ async function switchCamera() {
       // The old camera is gone; reopen the one we had, as a new part, so the run can finish.
       try { cam = await openCamera(facing, false); recorder = newRecorder(new MediaStream([cam.getVideoTracks()[0], mic.getAudioTracks()[0]])); run.parts.push(settingsOf(cam.getVideoTracks()[0], facing)); } catch (e) { log("Reopen failed: " + e.name); }
     }
+    overlay(false); timerResume();
   }
   const micTrack = mic.getAudioTracks()[0];
   entry.micLive = micState() === "live";
@@ -299,6 +380,7 @@ async function stopRec() {
   if (last.state !== "inactive") last.stop();
   const blob = await last.done;
   run.recordedSec = +((now() - run.t0) / 1000).toFixed(1);
+  run.timerSec = timerStop();
   run.micAtEnd = micState();
   if (run.mode === "canvas") {
     resultBlob = blob;
@@ -374,7 +456,8 @@ function playCheck() {
   $("btnPlayCheck").disabled = true;
   say("Playing it through, muted and fast…");
   const startedAt = now(); let stalls = 0, lastT = -1, jumps = 0;
-  result.muted = true; result.currentTime = 0;
+  result.src = resultUrl; // reloaded, so the playback-quality counters start at zero
+  result.muted = true;
   try { result.playbackRate = 8; } catch (e) { /* some browsers cap it */ }
   const onTime = () => { if (lastT >= 0 && result.currentTime + 0.25 < lastT) jumps++; lastT = result.currentTime; };
   const finish = (ok, why) => {
@@ -383,6 +466,11 @@ function playCheck() {
     result.playbackRate = 1; result.muted = false;
     const q = result.getVideoPlaybackQuality ? result.getVideoPlaybackQuality() : null;
     run.playsThrough = { ok, why, reachedSec: +result.currentTime.toFixed(1), stalls, backwardJumps: jumps, wallSec: +((now() - startedAt) / 1000).toFixed(1), droppedOnPlayback: q ? q.droppedVideoFrames : null };
+    // The file's real frame rate: every frame decoded from it (shown or dropped at 8×) over its duration.
+    const duration = run.fileDurationSec || (Number.isFinite(result.duration) ? result.duration : null);
+    run.fileFrames = q && ok ? q.totalVideoFrames : null;
+    run.fileFps = run.fileFrames && duration ? +(run.fileFrames / duration).toFixed(1) : null;
+    if (run.fileFps) log("The file has " + run.fileFrames + " frames over " + duration + " s: " + run.fileFps + " fps.");
     render();
     say(ok ? "It played straight through." : "It didn't play straight through: " + why + ".", !ok);
     $("btnPlayCheck").disabled = false;
@@ -411,7 +499,12 @@ function render() {
   const s = run, rows = [
     ["Approach", s.mode === "canvas" ? "A. Canvas" : "B. Parts"],
     ["Recording type", s.mime || "recorder's own"],
-    ["Recorded time", (s.recordedSec || "?") + " s"],
+    ["Recorded time", (s.recordedSec || "?") + " s (timer: " + (s.timerSec != null ? s.timerSec + " s" : "?") + ")"],
+    ["Canvas size (A)", s.canvas || "n/a"],
+    ["Switch order (B)", s.mode === "parts" ? s.switches.map((x) => x.order || "?").join(", ") || "none" : "n/a"],
+    ["Switch phases (B), ms", s.mode === "parts" ? s.switches.map((x) => x.phases ? ["recorderStop", "trackStop", "getUserMedia", "firstFrame", "recorderStart"].map((k) => k + " " + (x.phases[k] != null ? x.phases[k] : "?")).join(" · ") : (x.error || "?")).join(" | ") || "none" : "n/a"],
+    ["Switch to new part (B), ms", s.mode === "parts" ? s.switches.map((x) => x.totalMs != null ? x.totalMs : "?").join(", ") || "none" : "n/a"],
+    ["Old camera once the new one opened (B, new-first)", s.switches.some((x) => x.oldCameraAfterOpen) ? s.switches.map((x) => x.oldCameraAfterOpen || "—").join(", ") : "n/a"],
     ["Switches", s.switches.length + " (" + s.switches.filter((x) => x.error).length + " failed)"],
     ["Switch gaps", s.switches.map((x) => x.gapMs == null ? (x.error || "?") : x.gapMs + " ms").join(", ") || "none"],
     ["Mic live after every switch", s.switches.length ? String(s.switches.every((x) => x.micLive)) : "n/a"],
@@ -422,6 +515,7 @@ function render() {
     ["Join", s.join ? (s.join.ok ? "ok" + (s.join.ms != null ? " in " + s.join.ms + " ms" : "") : "failed: " + s.join.error) : "n/a"],
     ["Part sizes", s.join ? s.join.partSizes.map((p) => p.width + "×" + p.height + " " + p.facing).join(" | ") : "n/a"],
     ["File duration", s.fileDurationSec != null ? s.fileDurationSec + " s" : "unknown"],
+    ["File frame rate (decoded)", s.fileFps != null ? s.fileFps + " fps (" + s.fileFrames + " frames)" : "after the play check"],
     ["Plays straight through", s.playsThrough ? (s.playsThrough.ok ? "yes" : "no: " + s.playsThrough.why) + " (reached " + s.playsThrough.reachedSec + " s, stalls " + s.playsThrough.stalls + ")" : "not checked yet"],
   ];
   const body = $("summary"); body.textContent = "";
