@@ -1,0 +1,449 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Camera Switch Spike</title>
+<!--
+  MRX spike: switching cameras mid-take. Throwaway test page; findings go to
+  docs systems/mrx/spikes/camera-switch.md. Nothing leaves this page: no upload, no analytics, no device labels.
+  MRX's own code is imported from libRio's published tree (never copied): the MIME cascade and the built-in join.
+-->
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1a1a1a; --muted: #555555; --line: #c4c4c4; --panel: #f3f4f6;
+    --accent: #1f5fbf; --accent-fg: #ffffff; --bad: #a4161a; --good: #1b6b2f; --focus: #b35c00;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #121417; --fg: #eceff3; --muted: #b5bcc6; --line: #4a515b; --panel: #1d2127;
+      --accent: #7fb0ff; --accent-fg: #0b1220; --bad: #ff8a8f; --good: #7fd99a; --focus: #ffb35c;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #121417; --fg: #eceff3; --muted: #b5bcc6; --line: #4a515b; --panel: #1d2127;
+    --accent: #7fb0ff; --accent-fg: #0b1220; --bad: #ff8a8f; --good: #7fd99a; --focus: #ffb35c;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 1.5rem; margin: 0 0 .25rem; }
+  h2 { font-size: 1.15rem; margin: 1.5rem 0 .5rem; }
+  p.lede { color: var(--muted); margin-top: 0; }
+  fieldset { border: 1px solid var(--line); border-radius: 6px; margin: 0 0 1rem; padding: .5rem 1rem 1rem; }
+  legend { font-weight: 600; padding: 0 .25rem; }
+  .row { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: center; }
+  label { display: inline-flex; gap: .4rem; align-items: center; min-height: 44px; }
+  input[type="number"] { width: 5.5rem; min-height: 44px; font: inherit; padding: 0 .5rem; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 4px; }
+  button { font: inherit; min-height: 44px; min-width: 44px; padding: 0 1rem; border-radius: 6px; border: 1px solid var(--accent); background: var(--accent); color: var(--accent-fg); cursor: pointer; }
+  button.secondary { background: transparent; color: var(--fg); border-color: var(--line); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  :focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+  .stage { display: grid; gap: .75rem; grid-template-columns: 1fr; margin: 1rem 0; }
+  @media (min-width: 700px) { .stage { grid-template-columns: 1fr 1fr; } }
+  figure { margin: 0; }
+  figcaption { color: var(--muted); font-size: .9rem; }
+  video, canvas { width: 100%; background: #000; border-radius: 4px; display: block; aspect-ratio: 16 / 9; }
+  #status { font-weight: 600; min-height: 1.5em; }
+  #status.bad { color: var(--bad); }
+  table { border-collapse: collapse; width: 100%; font-size: .95rem; }
+  th, td { text-align: left; border-bottom: 1px solid var(--line); padding: .35rem .5rem; vertical-align: top; }
+  th { width: 45%; font-weight: 600; }
+  pre { background: var(--panel); padding: .75rem; overflow-x: auto; border-radius: 4px; font-size: .85rem; white-space: pre-wrap; word-break: break-word; }
+  ol#log { padding-left: 1.5rem; font-size: .9rem; color: var(--muted); max-height: 16rem; overflow-y: auto; }
+  .hint { color: var(--muted); font-size: .9rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Camera switch spike</h1>
+  <p class="lede">A test page for the MRX team. It records on this device, switches between the front and back camera mid-take, and measures what happens. Nothing is uploaded. Set the screen not to lock before a long run.</p>
+
+  <fieldset>
+    <legend>Approach</legend>
+    <div class="row">
+      <label><input type="radio" name="mode" value="canvas" checked> A. Canvas (one recorder)</label>
+      <label><input type="radio" name="mode" value="parts"> B. Parts (a new recorder per camera, joined at the end)</label>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>Automatic switching (optional)</legend>
+    <div class="row">
+      <label for="autoEvery">Switch every (seconds) <input id="autoEvery" type="number" min="0" step="1" value="0" aria-describedby="autoHint"></label>
+      <label for="autoTimes">Number of switches <input id="autoTimes" type="number" min="0" step="1" value="5"></label>
+      <label for="autoStop">Stop after (minutes) <input id="autoStop" type="number" min="0" step="0.5" value="0"></label>
+    </div>
+    <p id="autoHint" class="hint">0 means off: switch with the button. For the 2-minute run, try 20 s × 5 and stop after 2. For the 20-minute run, try 200 s × 5 and stop after 20.</p>
+  </fieldset>
+
+  <div class="row" role="group" aria-label="Recording controls">
+    <button id="btnCamera" type="button">Turn on camera</button>
+    <button id="btnRecord" type="button" disabled>Start recording</button>
+    <button id="btnSwitch" type="button" disabled>Switch camera</button>
+    <button id="btnStop" type="button" disabled>Stop</button>
+  </div>
+  <p id="status" role="status"></p>
+
+  <div class="stage">
+    <figure>
+      <video id="live" playsinline muted autoplay aria-label="Live camera"></video>
+      <figcaption>Live camera (not recorded directly in approach A)</figcaption>
+    </figure>
+    <figure>
+      <canvas id="canvas" width="1280" height="720" aria-label="What approach A records"></canvas>
+      <figcaption>What approach A records: 1280 × 720, letterboxed</figcaption>
+    </figure>
+  </div>
+
+  <h2>Result</h2>
+  <video id="result" controls playsinline aria-label="The recorded result"></video>
+  <div class="row" style="margin-top:.5rem">
+    <button id="btnPlayCheck" type="button" class="secondary" disabled>Check it plays straight through</button>
+    <button id="btnDownload" type="button" class="secondary" disabled>Download the result</button>
+    <button id="btnCopy" type="button" class="secondary" disabled>Copy the run summary</button>
+  </div>
+
+  <h2>Run summary</h2>
+  <table>
+    <caption class="hint" style="text-align:left">Fill the doc's results table from this. No device names are recorded.</caption>
+    <tbody id="summary"><tr><th scope="row">Run</th><td>Not started</td></tr></tbody>
+  </table>
+  <pre id="json" aria-label="Run summary as JSON"></pre>
+
+  <h2>Event log</h2>
+  <ol id="log"></ol>
+</main>
+
+<script type="module">
+// MRX's own modules, from libRio's published tree (same origin): the cascade and the built-in join (R-34, R-142.2).
+import { pickMimeType } from "/libRio/source/m_mediax/capture/mimeType.js";
+import { inspectBuiltin, builtinMatch, joinBuiltin } from "/libRio/source/m_mediax/convert/builtinJoin.js";
+
+const $ = (id) => document.getElementById(id);
+const W = 1280, H = 720, FPS = 30;
+const live = $("live"), canvas = $("canvas"), ctx = canvas.getContext("2d"), result = $("result");
+const now = () => performance.now();
+
+let mic = null, cam = null, facing = "user", recorder = null, mime = null;
+let run = null, parts = [], chunks = [], resultBlob = null, resultUrl = null;
+let drawing = false, held = null, awaitingFrame = null, autoTimer = null, stopTimer = null, switching = false;
+
+function mode() { return document.querySelector('input[name="mode"]:checked').value; }
+function say(text, bad) { const s = $("status"); s.textContent = text; s.className = bad ? "bad" : ""; }
+function log(text) {
+  const li = document.createElement("li");
+  const t = run ? ((now() - run.t0) / 1000).toFixed(2) + " s: " : "";
+  li.textContent = t + text;
+  $("log").appendChild(li);
+  li.scrollIntoView({ block: "nearest" });
+}
+function setButtons(state) {
+  $("btnCamera").disabled = state !== "off";
+  $("btnRecord").disabled = state !== "ready";
+  $("btnSwitch").disabled = state !== "recording";
+  $("btnStop").disabled = state !== "recording";
+  for (const r of document.querySelectorAll('input[name="mode"]')) r.disabled = state === "recording";
+}
+function micState() { const t = mic && mic.getAudioTracks()[0]; return t ? (t.readyState === "live" && !t.muted ? "live" : t.readyState + (t.muted ? ", muted" : "")) : "none"; }
+function settingsOf(track, which) { const s = track && track.getSettings ? track.getSettings() : {}; return { width: s.width || null, height: s.height || null, facing: s.facingMode || which }; }
+
+/** Open a camera by facingMode. `exact` on a switch, so the browser can't quietly hand back the same one. */
+async function openCamera(which, exact) {
+  const video = { facingMode: exact ? { exact: which } : which, width: { ideal: 1280 }, height: { ideal: 720 } };
+  const stream = await navigator.mediaDevices.getUserMedia({ video, audio: false });
+  live.srcObject = stream;
+  await live.play().catch(() => {});
+  return stream;
+}
+
+// ── Approach A: draw the active camera onto a fixed canvas ──────────────────
+function drawLetterboxed(source, sw, sh) {
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0, 0, W, H);
+  if (!sw || !sh) return;
+  const k = Math.min(W / sw, H / sh), dw = sw * k, dh = sh * k;
+  ctx.drawImage(source, (W - dw) / 2, (H - dh) / 2, dw, dh);
+}
+function tick() {
+  if (!drawing) return;
+  if (held) {
+    // Switching: keep painting the last frame, so the recorder never starves.
+    ctx.drawImage(held, 0, 0);
+    if (live.videoWidth && live.readyState >= 2 && awaitingFrame) {
+      const gap = now() - awaitingFrame.t;
+      run.switches[run.switches.length - 1].gapMs = Math.round(gap);
+      log("New camera's first frame after " + Math.round(gap) + " ms (frozen frame).");
+      held = null; awaitingFrame = null; switching = false;
+    }
+  } else if (live.videoWidth) {
+    drawLetterboxed(live, live.videoWidth, live.videoHeight);
+    if (run && !live.requestVideoFrameCallback) run.paints++;
+  }
+  requestAnimationFrame(tick);
+}
+function countFrames() {
+  // Distinct camera frames reaching the canvas (Safari 15.4+, Chrome); iOS 14 counts paints instead.
+  if (!live.requestVideoFrameCallback) return;
+  live.requestVideoFrameCallback(() => { if (run && !held) run.cameraFrames++; if (drawing) countFrames(); });
+}
+
+// ── Recording ────────────────────────────────────────────────────────────────
+function newRecorder(stream) {
+  const rec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+  const mine = [];
+  rec.ondataavailable = (e) => { if (e.data && e.data.size) mine.push(e.data); };
+  rec.onerror = (e) => { const name = (e.error && e.error.name) || "error"; run.errors.push(name); log("Recorder error: " + name); };
+  rec.onstart = () => { if (run.pendingStart) { const gap = now() - run.pendingStart; run.switches[run.switches.length - 1].gapMs = Math.round(gap); log("New part started " + Math.round(gap) + " ms after the switch (cut)."); run.pendingStart = null; switching = false; } };
+  rec.done = new Promise((resolve) => { rec.onstop = () => resolve(new Blob(mine, { type: (mine[0] && mine[0].type) || mime || "" })); });
+  rec.start(1000);
+  return rec;
+}
+
+async function turnOn() {
+  try {
+    say("Asking for the microphone and front camera…");
+    mic = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    cam = await openCamera("user", false);
+    facing = "user";
+    mime = pickMimeType("video", { isTypeSupported: (t) => MediaRecorder.isTypeSupported(t) });
+    log("Camera and microphone on. Type: " + (mime || "none passed the cascade; recorder picks its own"));
+    drawing = true; requestAnimationFrame(tick); countFrames();
+    setButtons("ready");
+    say("Ready. Choose an approach and start recording.");
+  } catch (err) {
+    say("Couldn't turn on the camera or microphone: " + err.name, true);
+    log("getUserMedia failed: " + err.name);
+  }
+}
+
+function startRec() {
+  const m = mode();
+  run = { mode: m, ua: navigator.userAgent, mime, t0: now(), switches: [], errors: [], paints: 0, cameraFrames: 0,
+          micAtStart: micState(), parts: [], pendingStart: null };
+  parts = []; resultBlob = null; $("result").removeAttribute("src");
+  $("log").textContent = "";
+  try {
+    if (m === "canvas") {
+      const stream = new MediaStream([canvas.captureStream(FPS).getVideoTracks()[0], mic.getAudioTracks()[0]]);
+      recorder = newRecorder(stream);
+    } else {
+      recorder = newRecorder(new MediaStream([cam.getVideoTracks()[0], mic.getAudioTracks()[0]]));
+      run.parts.push(settingsOf(cam.getVideoTracks()[0], facing));
+    }
+  } catch (err) {
+    say("The recorder wouldn't start: " + err.name, true); log("MediaRecorder failed: " + err.name); return;
+  }
+  log("Recording (" + (m === "canvas" ? "A, canvas" : "B, parts") + ").");
+  setButtons("recording");
+  say("Recording. Switch camera when ready.");
+  const every = Number($("autoEvery").value), times = Number($("autoTimes").value), stopMin = Number($("autoStop").value);
+  if (every > 0 && times > 0) {
+    let n = 0;
+    autoTimer = setInterval(() => { if (++n > times) { clearInterval(autoTimer); return; } switchCamera(); }, every * 1000);
+  }
+  if (stopMin > 0) stopTimer = setTimeout(stopRec, stopMin * 60000);
+}
+
+async function switchCamera() {
+  if (switching || !recorder) return;
+  switching = true;
+  const next = facing === "user" ? "environment" : "user";
+  const micBefore = mic.getAudioTracks()[0].id;
+  const entry = { at: ((now() - run.t0) / 1000).toFixed(1), to: next, gapMs: null, micLive: null, sameMicTrack: null, error: null };
+  run.switches.push(entry);
+  say("Switching to the " + (next === "user" ? "front" : "back") + " camera…");
+  try {
+    if (run.mode === "canvas") {
+      held = document.createElement("canvas"); held.width = W; held.height = H;
+      held.getContext("2d").drawImage(canvas, 0, 0);
+      awaitingFrame = { t: now() };
+      for (const t of cam.getVideoTracks()) t.stop();
+      cam = await openCamera(next, true);
+      // The mic track is never touched.
+    } else {
+      run.pendingStart = now();
+      recorder.pause();
+      const old = recorder;
+      old.stop();
+      parts.push(await old.done);
+      for (const t of cam.getVideoTracks()) t.stop();
+      cam = await openCamera(next, true);
+      recorder = newRecorder(new MediaStream([cam.getVideoTracks()[0], mic.getAudioTracks()[0]]));
+      run.parts.push(settingsOf(cam.getVideoTracks()[0], next));
+    }
+    facing = next;
+  } catch (err) {
+    entry.error = err.name; switching = false; held = null; awaitingFrame = null;
+    log("Switch failed: " + err.name);
+    say("The switch failed: " + err.name + ". Recording continues if it can.", true);
+    if (run.mode === "parts" && (!recorder || recorder.state === "inactive")) {
+      // The old camera is gone; reopen the one we had, as a new part, so the run can finish.
+      try { cam = await openCamera(facing, false); recorder = newRecorder(new MediaStream([cam.getVideoTracks()[0], mic.getAudioTracks()[0]])); run.parts.push(settingsOf(cam.getVideoTracks()[0], facing)); } catch (e) { log("Reopen failed: " + e.name); }
+    }
+  }
+  const micTrack = mic.getAudioTracks()[0];
+  entry.micLive = micState() === "live";
+  entry.sameMicTrack = micTrack.id === micBefore;
+  log("Switch " + run.switches.length + ": microphone " + micState() + ".");
+  if (!entry.error) say("Recording on the " + (facing === "user" ? "front" : "back") + " camera.");
+}
+
+async function stopRec() {
+  clearInterval(autoTimer); clearTimeout(stopTimer);
+  if (!recorder) return;
+  setButtons("ready");
+  say("Stopping and finishing the file…");
+  const last = recorder; recorder = null;
+  if (last.state !== "inactive") last.stop();
+  const blob = await last.done;
+  run.recordedSec = +((now() - run.t0) / 1000).toFixed(1);
+  run.micAtEnd = micState();
+  if (run.mode === "canvas") {
+    resultBlob = blob;
+    run.droppedFrames = droppedEstimate();
+  } else {
+    parts.push(blob);
+    run.join = await joinParts(parts);
+  }
+  run.bytes = resultBlob ? resultBlob.size : 0;
+  if (resultBlob) {
+    if (resultUrl) URL.revokeObjectURL(resultUrl);
+    resultUrl = URL.createObjectURL(resultBlob);
+    result.src = resultUrl;
+    run.fileDurationSec = await mediaDuration(result);
+    $("btnPlayCheck").disabled = false; $("btnDownload").disabled = false;
+  }
+  if (!resultBlob && parts.length) { $("btnDownload").disabled = false; $("btnDownload").textContent = "Download the parts"; }
+  $("btnCopy").disabled = false;
+  render();
+  say(resultBlob ? "Done. Check it plays straight through, then download or copy the summary." : "Done, but there's no single file: see the join result.", !resultBlob);
+}
+
+function droppedEstimate() {
+  // Expected camera frames at 30/s over the recorded time, minus the time spent frozen on purpose.
+  const frozenSec = run.switches.reduce((n, s) => n + (s.gapMs || 0), 0) / 1000;
+  const expected = Math.round((run.recordedSec - frozenSec) * FPS);
+  const got = live.requestVideoFrameCallback ? run.cameraFrames : run.paints;
+  return { expected, got, basis: live.requestVideoFrameCallback ? "camera frames (requestVideoFrameCallback)" : "canvas paints (no requestVideoFrameCallback: an upper bound)" };
+}
+
+async function joinParts(list) {
+  const out = { parts: list.length, partSizes: run.parts, match: null, ok: false, durationSec: null, error: null, ms: null };
+  if (list.length === 1) { resultBlob = list[0]; out.ok = true; return out; }
+  const t = now();
+  try {
+    const inspected = [];
+    for (const b of list) inspected.push(await inspectBuiltin(b));
+    out.match = builtinMatch(inspected);
+    if (!out.match) {
+      out.error = "parts don't match (MRX would re-encode with its library here, R-141.3)";
+      log("Join: the parts don't match, so the built-in join can't. Each part can still be downloaded.");
+      resultBlob = null;
+      return out;
+    }
+    const joined = await joinBuiltin(inspected);
+    resultBlob = joined.blob;
+    out.ok = true; out.durationSec = +joined.durationSec.toFixed(2);
+    log("Joined " + list.length + " parts.");
+  } catch (err) {
+    out.error = err.message || err.name;
+    log("Join failed: " + out.error);
+    resultBlob = null;
+  }
+  out.ms = Math.round(now() - t);
+  return out;
+}
+
+/** A recorded WebM often says Infinity until it's sought to the end. */
+function mediaDuration(media) {
+  return new Promise((resolve) => {
+    const done = () => resolve(Number.isFinite(media.duration) ? +media.duration.toFixed(2) : null);
+    setTimeout(done, 15000); // a file the browser can't read never fires either event
+    media.onerror = () => resolve(null);
+    media.onloadedmetadata = () => {
+      if (Number.isFinite(media.duration)) return done();
+      media.ondurationchange = () => { if (Number.isFinite(media.duration)) { media.ondurationchange = null; media.currentTime = 0; done(); } };
+      media.currentTime = 1e9;
+    };
+  });
+}
+
+function playCheck() {
+  $("btnPlayCheck").disabled = true;
+  say("Playing it through, muted and fast…");
+  const startedAt = now(); let stalls = 0, lastT = -1, jumps = 0;
+  result.muted = true; result.currentTime = 0;
+  try { result.playbackRate = 8; } catch (e) { /* some browsers cap it */ }
+  const onTime = () => { if (lastT >= 0 && result.currentTime + 0.25 < lastT) jumps++; lastT = result.currentTime; };
+  const finish = (ok, why) => {
+    result.removeEventListener("timeupdate", onTime);
+    result.onended = result.onerror = result.onstalled = null;
+    result.playbackRate = 1; result.muted = false;
+    const q = result.getVideoPlaybackQuality ? result.getVideoPlaybackQuality() : null;
+    run.playsThrough = { ok, why, reachedSec: +result.currentTime.toFixed(1), stalls, backwardJumps: jumps, wallSec: +((now() - startedAt) / 1000).toFixed(1), droppedOnPlayback: q ? q.droppedVideoFrames : null };
+    render();
+    say(ok ? "It played straight through." : "It didn't play straight through: " + why + ".", !ok);
+    $("btnPlayCheck").disabled = false;
+  };
+  result.addEventListener("timeupdate", onTime);
+  result.onstalled = () => { stalls++; };
+  result.onerror = () => finish(false, "playback error");
+  result.onended = () => finish(true, "ended");
+  result.play().catch((e) => finish(false, e.name));
+}
+
+function save(blob, name) {
+  const ext = blob.type.indexOf("mp4") >= 0 ? "mp4" : "webm";
+  const url = URL.createObjectURL(blob), a = document.createElement("a");
+  a.href = url; a.download = name + "." + ext;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+function download() {
+  const stamp = "camera-switch-" + run.mode + "-" + Date.now();
+  if (resultBlob) return save(resultBlob, stamp);
+  parts.forEach((p, i) => save(p, stamp + "-part" + (i + 1))); // the join failed: each part, for a desktop look
+}
+
+function render() {
+  const s = run, rows = [
+    ["Approach", s.mode === "canvas" ? "A. Canvas" : "B. Parts"],
+    ["Recording type", s.mime || "recorder's own"],
+    ["Recorded time", (s.recordedSec || "?") + " s"],
+    ["Switches", s.switches.length + " (" + s.switches.filter((x) => x.error).length + " failed)"],
+    ["Switch gaps", s.switches.map((x) => x.gapMs == null ? (x.error || "?") : x.gapMs + " ms").join(", ") || "none"],
+    ["Mic live after every switch", s.switches.length ? String(s.switches.every((x) => x.micLive)) : "n/a"],
+    ["Same mic track throughout", s.switches.length ? String(s.switches.every((x) => x.sameMicTrack)) : "n/a"],
+    ["Mic at end", s.micAtEnd || "?"],
+    ["Recorder errors", s.errors.length ? s.errors.join(", ") : "none"],
+    ["Dropped frames", s.droppedFrames ? Math.max(0, s.droppedFrames.expected - s.droppedFrames.got) + " of " + s.droppedFrames.expected + " (" + s.droppedFrames.basis + ")" : (s.mode === "parts" ? "n/a (camera recorded directly)" : "?")],
+    ["Join", s.join ? (s.join.ok ? "ok" + (s.join.ms != null ? " in " + s.join.ms + " ms" : "") : "failed: " + s.join.error) : "n/a"],
+    ["Part sizes", s.join ? s.join.partSizes.map((p) => p.width + "×" + p.height + " " + p.facing).join(" | ") : "n/a"],
+    ["File duration", s.fileDurationSec != null ? s.fileDurationSec + " s" : "unknown"],
+    ["Plays straight through", s.playsThrough ? (s.playsThrough.ok ? "yes" : "no: " + s.playsThrough.why) + " (reached " + s.playsThrough.reachedSec + " s, stalls " + s.playsThrough.stalls + ")" : "not checked yet"],
+  ];
+  const body = $("summary"); body.textContent = "";
+  for (const [k, v] of rows) {
+    const tr = document.createElement("tr"), th = document.createElement("th"), td = document.createElement("td");
+    th.scope = "row"; th.textContent = k; td.textContent = v; tr.append(th, td); body.appendChild(tr);
+  }
+  const { t0, pendingStart, paints, cameraFrames, ...json } = s;
+  $("json").textContent = JSON.stringify(json, null, 2);
+}
+
+$("btnCamera").addEventListener("click", turnOn);
+$("btnRecord").addEventListener("click", startRec);
+$("btnSwitch").addEventListener("click", switchCamera);
+$("btnStop").addEventListener("click", stopRec);
+$("btnPlayCheck").addEventListener("click", playCheck);
+$("btnDownload").addEventListener("click", download);
+$("btnCopy").addEventListener("click", async () => {
+  try { await navigator.clipboard.writeText($("json").textContent); say("Summary copied."); }
+  catch (e) { say("Couldn't copy: select the JSON under Run summary instead.", true); }
+});
+if (!window.MediaRecorder || !navigator.mediaDevices) { say("This browser can't record here (no MediaRecorder or camera access).", true); $("btnCamera").disabled = true; }
+</script>
+</body>
+</html>
