@@ -1,0 +1,6 @@
+# LF in every checkout, whatever the machine's core.autocrlf setting.
+* text=auto eol=lf
+
+# Binary: never convert.
+*.png binary
+*.ico binary
